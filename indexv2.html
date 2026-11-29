@@ -213,6 +213,7 @@
     <div class="tab" data-tab="summary">📊 สรุปค่าใช้จ่ายรายเดือน</div>
     <div class="tab" data-tab="debt">💳 สรุปหนี้ที่ต้องชำระ</div>
     <div class="tab" data-tab="natfinance">💰 รายรับ-รายจ่ายนัท</div>
+    <div class="tab" data-tab="panfinance">💰 รายรับ-รายจ่ายป่าน</div>
     <div class="tab" data-tab="categories">🏷️ ตั้งค่าหมวดหมู่</div>
     <div class="tab" data-tab="debtsettings">⚙️ ตั้งค่าหนี้ประจำเดือน</div>
     <div class="tab" data-tab="history">🗂️ ประวัติทั้งหมด</div>
@@ -234,6 +235,7 @@ const DEFAULT_CATEGORIES = [
   { id: "pan", name: "ป่านคนเดียว", keywords: ["โทรศัพท์ป่าน","TRUE MOVE H PAN","KRUNGSRI บัตรป่าน","UOB"] },
   { id: "home", name: "ค่าใช้จ่ายในบ้าน", keywords: ["MAKRO","SHOPEE","TIKTOK","MEGA HOME"] },
   { id: "trip", name: "เที่ยวเล็ก", keywords: ["GRAB","EXPRESSWAY","EVST"] },
+  { id: "meaw_craft", name: "ค่าใช้จ่ายร้าน meaw craft", keywords: ["MEAW CRAFT"] },
   // Special "split" category: any transaction tagged with this category is not counted
   // under its own name — its amount is divided evenly and added into the categories
   // listed in splitInto instead (here: half to นัทคนเดียว, half to ป่านคนเดียว).
@@ -287,7 +289,9 @@ function defaultState(){
     categories: JSON.parse(JSON.stringify(DEFAULT_CATEGORIES)),
     debtItems: JSON.parse(JSON.stringify(DEFAULT_DEBT_ITEMS)),
     excludeKeywords: DEFAULT_EXCLUDE_KEYWORDS.slice(),
-    months: {},           // { "2569-07": { transactions:[...], sources:[...], debtPaid:{} } }
+    addedMeawCraftCategory: true,
+    installments: [],     // personal installment plans for Nat/Pan tabs (see renderInstallmentsBox)
+    months: {},         // { "2569-07": { transactions:[...], sources:[...], debtPaid:{} } }
     activeMonthKey: `${now.getFullYear()+543}-${String(now.getMonth()+1).padStart(2,"0")}`
   };
 }
@@ -299,14 +303,26 @@ function migrateState(parsed){
   if(!parsed.categories.some(c=>c.id===SPLIT_HALF_CATEGORY_ID)){
     parsed.categories.push({ id: SPLIT_HALF_CATEGORY_ID, name: "รวมกันแล้วหารสอง", keywords: [], splitInto: ["nat","pan"] });
   }
+  // Existing saved/synced data predates this category, so add it exactly once (the flag stops it
+  // from reappearing if the user later deletes it on purpose).
+  if(!parsed.addedMeawCraftCategory){
+    if(!parsed.categories.some(c=>c.id==="meaw_craft")){
+      parsed.categories.push({ id: "meaw_craft", name: "ค่าใช้จ่ายร้าน meaw craft", keywords: ["MEAW CRAFT"] });
+    }
+    parsed.addedMeawCraftCategory = true;
+  }
   if(!parsed.debtItems) parsed.debtItems = JSON.parse(JSON.stringify(DEFAULT_DEBT_ITEMS));
   parsed.debtItems.forEach(d=>{ if(typeof d.totalInstallments !== "number") d.totalInstallments = 0; });
+  if(!Array.isArray(parsed.installments)) parsed.installments = [];
   if(!parsed.months) parsed.months = {};
   // Older saved months won't have natFinance (Nat's personal income/expense tracker) yet.
   Object.values(parsed.months).forEach(bucket=>{
     if(!bucket.natFinance) bucket.natFinance = { income: [], customExpenses: [] };
     if(!Array.isArray(bucket.natFinance.income)) bucket.natFinance.income = [];
     if(!Array.isArray(bucket.natFinance.customExpenses)) bucket.natFinance.customExpenses = [];
+    if(!bucket.panFinance) bucket.panFinance = { income: [], customExpenses: [] };
+    if(!Array.isArray(bucket.panFinance.income)) bucket.panFinance.income = [];
+    if(!Array.isArray(bucket.panFinance.customExpenses)) bucket.panFinance.customExpenses = [];
   });
   if(!parsed.activeMonthKey){
     const now = new Date();
@@ -430,8 +446,9 @@ function monthLabel(key){
   return `${THAI_MONTHS[parseInt(m,10)-1]} ${y}`;
 }
 function ensureMonth(key){
-  if(!state.months[key]) state.months[key] = { transactions: [], sources: [], debtPaid: {}, natFinance: { income: [], customExpenses: [] } };
+  if(!state.months[key]) state.months[key] = { transactions: [], sources: [], debtPaid: {}, natFinance: { income: [], customExpenses: [] }, panFinance: { income: [], customExpenses: [] } };
   if(!state.months[key].natFinance) state.months[key].natFinance = { income: [], customExpenses: [] };
+  if(!state.months[key].panFinance) state.months[key].panFinance = { income: [], customExpenses: [] };
   return state.months[key];
 }
 
@@ -603,6 +620,7 @@ function render(){
   if(currentTab === "summary") return renderSummary(main);
   if(currentTab === "debt") return renderDebtSummary(main);
   if(currentTab === "natfinance") return renderNatFinance(main);
+  if(currentTab === "panfinance") return renderPanFinance(main);
   if(currentTab === "categories") return renderCategories(main);
   if(currentTab === "debtsettings") return renderDebtSettings(main);
   if(currentTab === "history") return renderHistory(main);
@@ -1112,6 +1130,109 @@ function renderDebtTimeline(anchorKey){
   finishList.innerHTML = html || `<li class="muted">ยังไม่มีข้อมูล</li>`;
 }
 
+/* ============================= PERSONAL INSTALLMENT PLANS (Nat & Pan tabs) ============================= */
+// A plan is { id, owner:"nat"|"pan", name, amount (per month), total (installments), startKey ("YYYY-MM") }.
+// It's time-driven: in month M, the installment number is (M - startKey + 1). The plan counts toward the
+// owner's expenses only while that number is between 1 and total, so nothing has to be ticked each month.
+function monthIndex(key){ const [y,m] = key.split("-").map(Number); return y*12 + (m-1); }
+function installmentStatus(p, key){
+  const total = Math.max(1, Number(p.total) || 1);
+  const diff = monthIndex(key) - monthIndex(p.startKey);
+  const paidCount = Math.min(total, Math.max(0, diff + 1));
+  return {
+    total, paidCount, remaining: total - paidCount,
+    upcoming: diff < 0, finished: diff >= total, contributes: diff >= 0 && diff < total,
+    finishKey: addMonthsToKey(p.startKey, total - 1)
+  };
+}
+function installmentTotalFor(owner, key){
+  return state.installments
+    .filter(p => p.owner === owner && installmentStatus(p, key).contributes)
+    .reduce((s, p) => s + Number(p.amount || 0), 0);
+}
+function renderInstallmentsBox(owner, key, boxId, onChange){
+  const box = document.getElementById(boxId);
+  if(!box) return;
+  const plans = state.installments.filter(p => p.owner === owner);
+  const esc = s => String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");
+  const rows = plans.map(p=>{
+    const [sy, sm] = p.startKey.split("-");
+    const st = installmentStatus(p, key);
+    const status = st.upcoming ? `<span class="muted">ยังไม่เริ่ม</span>`
+      : (st.finished ? `<span class="badge-ok">ผ่อนครบแล้ว</span>` : `งวดที่ ${st.paidCount} / ${st.total}`);
+    const monthOpts = THAI_MONTHS.map((m,i)=>{
+      const mm = String(i+1).padStart(2,"0");
+      return `<option value="${mm}" ${mm===sm?"selected":""}>${m}</option>`;
+    }).join("");
+    return `<tr>
+      <td><input class="inline-edit" value="${esc(p.name)}" data-ins="${p.id}" data-f="name" placeholder="เช่น ผ่อนมือถือ"></td>
+      <td class="num"><input class="inline-edit" style="text-align:right" value="${p.amount}" data-ins="${p.id}" data-f="amount"></td>
+      <td class="num"><input class="inline-edit" style="text-align:right" value="${p.total}" data-ins="${p.id}" data-f="total"></td>
+      <td><select class="cat-select" data-ins="${p.id}" data-f="month">${monthOpts}</select></td>
+      <td><input class="inline-edit" type="number" style="width:80px" value="${sy}" data-ins="${p.id}" data-f="year"></td>
+      <td>${status}</td>
+      <td><button class="ghost" data-ins-del="${p.id}">✕</button></td>
+    </tr>`;
+  }).join("");
+
+  const chart = plans.map(p=>{
+    const st = installmentStatus(p, key);
+    const amt = Number(p.amount || 0);
+    const width = (st.paidCount / st.total * 100).toFixed(1);
+    const finishText = st.finished ? "ผ่อนครบแล้ว" : `จะหมดเดือน <b>${monthLabel(st.finishKey)}</b>`;
+    const meta = st.upcoming
+      ? `ยังไม่เริ่ม — เริ่มผ่อน ${monthLabel(p.startKey)} • ทั้งหมด ${st.total} งวด (${fmt(amt * st.total)} ฿)`
+      : `ผ่อนไปแล้ว ${st.paidCount} / ${st.total} งวด (${fmt(amt * st.paidCount)} ฿) • เหลืออีก ${st.remaining} งวด (${fmt(amt * st.remaining)} ฿)`;
+    return `<div class="debt-timeline-row">
+      <div class="debt-timeline-header"><span class="name">${esc(p.name) || "(ไม่มีชื่อ)"}</span><span class="finish">${finishText}</span></div>
+      <div class="debt-timeline-track"><div class="debt-timeline-fill ${st.finished ? "done" : ""}" style="width:${width}%"></div></div>
+      <div class="debt-timeline-meta">${meta}</div>
+    </div>`;
+  }).join("");
+
+  box.innerHTML = `
+    <div class="card">
+      <div class="toolbar"><h3 style="margin:0;">💳 รายการผ่อนชำระ (เพิ่มเอง)</h3>
+        <button data-ins-add="1">+ เพิ่มรายการผ่อน</button>
+      </div>
+      ${plans.length ? `<table>
+        <thead><tr><th>รายการ</th><th class="num">ยอดต่อเดือน (บาท)</th><th class="num">จำนวนงวด</th><th>เริ่มผ่อนเดือน</th><th>ปี (พ.ศ.)</th><th>งวดเดือนนี้</th><th></th></tr></thead>
+        <tbody>${rows}</tbody></table>
+        <div class="small-note">ยอดผ่อนจะถูกนับรวมในรายจ่ายอัตโนมัติทุกเดือนตั้งแต่เดือนที่เริ่ม จนครบจำนวนงวด — ไม่ต้องติ๊กเอง</div>`
+        : `<div class="small-note">ยังไม่มีรายการผ่อน — กด "+ เพิ่มรายการผ่อน" ด้านบน</div>`}
+    </div>
+    ${plans.length ? `<div class="card"><h3>📊 ความคืบหน้าการผ่อนชำระ (นับถึง ${monthLabel(key)})</h3>${chart}</div>` : ""}
+  `;
+
+  box.querySelector("[data-ins-add]").addEventListener("click", ()=>{
+    state.installments.push({ id: uid(), owner, name: "", amount: 0, total: 12, startKey: key });
+    saveState(); onChange();
+  });
+  box.querySelectorAll("[data-ins]").forEach(el=>{
+    el.addEventListener("change", ()=>{
+      const p = state.installments.find(x => x.id === el.dataset.ins);
+      if(!p) return;
+      const f = el.dataset.f;
+      if(f === "name") p.name = el.value;
+      else if(f === "amount") p.amount = parseFloat(el.value.replace(/,/g,"")) || 0;
+      else if(f === "total") p.total = Math.max(1, parseInt(el.value, 10) || 1);
+      else {
+        const row = el.closest("tr");
+        const nm = row.querySelector('[data-f="month"]').value;
+        const ny = parseInt(row.querySelector('[data-f="year"]').value, 10);
+        if(ny > 0) p.startKey = `${ny}-${nm}`;
+      }
+      saveState(); onChange();
+    });
+  });
+  box.querySelectorAll("[data-ins-del]").forEach(btn=>{
+    btn.addEventListener("click", ()=>{
+      state.installments = state.installments.filter(x => x.id !== btn.dataset.insDel);
+      saveState(); onChange();
+    });
+  });
+}
+
 /* ============================= NAT'S INCOME / EXPENSE TAB ============================= */
 // Reusable across the debt summary tab and here: describes each debt item's current
 // installment number ("งวดที่ X / Y") and whether it still counts toward totals this month.
@@ -1179,6 +1300,7 @@ function renderNatFinance(main){
       </table>
       <div class="small-note" id="customExpEmptyNote"></div>
     </div>
+    <div id="natInstallmentsBox"></div>
   `;
 
   document.getElementById("loadNatFinBtn").addEventListener("click", ()=>{
@@ -1204,7 +1326,7 @@ function renderNatFinanceBody(key){
   const autoDebtTotal = debtInfo.reduce((s, d) => s + (d.contributes ? Number(d.item.amount || 0) : 0), 0);
   const incomeTotal = bucket.natFinance.income.reduce((s, r) => s + Number(r.amount || 0), 0);
   const customExpTotal = bucket.natFinance.customExpenses.reduce((s, r) => s + Number(r.amount || 0), 0);
-  const totalExpense = autoNatExpense + autoDebtTotal + customExpTotal;
+  const totalExpense = autoNatExpense + autoDebtTotal + customExpTotal + installmentTotalFor("nat", key);
   const net = incomeTotal - totalExpense;
 
   document.getElementById("natFinStats").innerHTML = `
@@ -1213,6 +1335,8 @@ function renderNatFinanceBody(key){
     <div class="stat-card"><div class="label">รายจ่ายรวม</div><div class="value" style="color:var(--red);">${fmt(totalExpense)} ฿</div></div>
     <div class="stat-card"><div class="label">คงเหลือสุทธิ</div><div class="value" style="color:${net >= 0 ? "var(--green)" : "var(--red)"};">${fmt(net)} ฿</div></div>
   `;
+
+  renderInstallmentsBox("nat", key, "natInstallmentsBox", ()=>renderNatFinanceBody(key));
 
   // --- Income (fully user-entered) ---
   const incomeBody = document.getElementById("natIncomeBody");
@@ -1288,6 +1412,127 @@ function renderNatFinanceBody(key){
       saveState(); renderNatFinanceBody(key);
     });
   });
+}
+
+/* ============================= PAN'S INCOME / EXPENSE TAB ============================= */
+// Same idea as Nat's tab, minus the debt section (the tracked debts are the ones Nat pays).
+// Pan's own category total (including her half of "split in half" items) is pulled in automatically.
+function renderPanFinance(main){
+  const key = state.activeMonthKey;
+  const bucket = ensureMonth(key);
+  main.innerHTML = `
+    <h2 class="page-title">รายรับ-รายจ่ายของป่านคนเดียว</h2>
+    <p class="page-desc">แยกเป็นรายเดือน — ค่าใช้จ่ายส่วนของป่านถูกดึงมาให้อัตโนมัติจากสรุปค่าใช้จ่ายรายเดือน ส่วนรายรับและรายจ่ายอื่นๆ เพิ่มเองได้ที่นี่</p>
+    <div class="card">
+      <div class="row">${monthPickerHtml(key, "panfin")}
+        <button id="loadPanFinBtn" class="secondary">แสดงผล</button>
+      </div>
+    </div>
+    <div class="stat-grid" id="panFinStats"></div>
+
+    <div class="card">
+      <div class="toolbar"><h3 style="margin:0;">💵 รายรับ</h3>
+        <button id="addPanIncomeBtn">+ เพิ่มรายรับ</button>
+      </div>
+      <table>
+        <thead><tr><th>รายการ</th><th class="num">ยอด (บาท)</th><th></th></tr></thead>
+        <tbody id="panIncomeBody"></tbody>
+      </table>
+      <div class="small-note" id="panIncomeEmptyNote"></div>
+    </div>
+
+    <div class="card">
+      <h3>💳 ค่าบัตรเครดิตของป่านคนเดียว (อัตโนมัติจากสรุปค่าใช้จ่ายรายเดือน)</h3>
+      <table>
+        <thead><tr><th>รายการ</th><th class="num">ยอด (บาท)</th></tr></thead>
+        <tbody id="panAutoExpenseBody"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="toolbar"><h3 style="margin:0;">🧾 รายจ่ายอื่นๆ (เพิ่มเอง)</h3>
+        <button id="addPanCustomExpBtn">+ เพิ่มรายจ่าย</button>
+      </div>
+      <table>
+        <thead><tr><th>รายการ</th><th class="num">ยอด (บาท)</th><th></th></tr></thead>
+        <tbody id="panCustomExpBody"></tbody>
+      </table>
+      <div class="small-note" id="panCustomExpEmptyNote"></div>
+    </div>
+    <div id="panInstallmentsBox"></div>
+  `;
+  document.getElementById("loadPanFinBtn").addEventListener("click", ()=>{
+    state.activeMonthKey = readMonthPicker("panfin"); saveState(); renderPanFinance(main);
+  });
+  document.getElementById("addPanIncomeBtn").addEventListener("click", ()=>{
+    bucket.panFinance.income.push({ id: uid(), desc: "", amount: 0 });
+    saveState(); renderPanFinanceBody(key);
+  });
+  document.getElementById("addPanCustomExpBtn").addEventListener("click", ()=>{
+    bucket.panFinance.customExpenses.push({ id: uid(), desc: "", amount: 0 });
+    saveState(); renderPanFinanceBody(key);
+  });
+  renderPanFinanceBody(key);
+}
+
+function renderPanFinanceBody(key){
+  const bucket = ensureMonth(key);
+  const pf = bucket.panFinance;
+  const { totals } = computeCategoryTotals(bucket);
+  const autoPanExpense = totals["pan"] || 0;
+  const incomeTotal = pf.income.reduce((s, r) => s + Number(r.amount || 0), 0);
+  const customExpTotal = pf.customExpenses.reduce((s, r) => s + Number(r.amount || 0), 0);
+  const totalExpense = autoPanExpense + customExpTotal + installmentTotalFor("pan", key);
+  const net = incomeTotal - totalExpense;
+
+  document.getElementById("panFinStats").innerHTML = `
+    <div class="stat-card"><div class="label">เดือน</div><div class="value" style="font-size:16px;">${monthLabel(key)}</div></div>
+    <div class="stat-card"><div class="label">รายรับรวม</div><div class="value" style="color:var(--green);">${fmt(incomeTotal)} ฿</div></div>
+    <div class="stat-card"><div class="label">รายจ่ายรวม</div><div class="value" style="color:var(--red);">${fmt(totalExpense)} ฿</div></div>
+    <div class="stat-card"><div class="label">คงเหลือสุทธิ</div><div class="value" style="color:${net >= 0 ? "var(--green)" : "var(--red)"};">${fmt(net)} ฿</div></div>
+  `;
+
+  renderInstallmentsBox("pan", key, "panInstallmentsBox", ()=>renderPanFinanceBody(key));
+
+  const bindList = (bodyId, emptyId, list, attrs, emptyMsg, placeholder)=>{
+    const body = document.getElementById(bodyId);
+    body.innerHTML = list.map(r => `
+      <tr>
+        <td><input class="inline-edit" value="${r.desc}" data-${attrs}-desc="${r.id}" placeholder="${placeholder}"></td>
+        <td class="num"><input class="inline-edit" style="text-align:right" value="${r.amount}" data-${attrs}-amt="${r.id}"></td>
+        <td><button class="ghost" data-${attrs}-del="${r.id}">✕</button></td>
+      </tr>`).join("");
+    document.getElementById(emptyId).textContent = list.length ? "" : emptyMsg;
+    body.querySelectorAll(`[data-${attrs}-desc]`).forEach(el=>{
+      el.addEventListener("change", ()=>{
+        list.find(r=>r.id===el.getAttribute(`data-${attrs}-desc`)).desc = el.value;
+        saveState();
+      });
+    });
+    body.querySelectorAll(`[data-${attrs}-amt]`).forEach(el=>{
+      el.addEventListener("change", ()=>{
+        list.find(r=>r.id===el.getAttribute(`data-${attrs}-amt`)).amount = parseFloat(el.value.replace(/,/g,""))||0;
+        saveState(); renderPanFinanceBody(key);
+      });
+    });
+    body.querySelectorAll(`[data-${attrs}-del]`).forEach(btn=>{
+      btn.addEventListener("click", ()=>{
+        const id = btn.getAttribute(`data-${attrs}-del`);
+        const idx = list.findIndex(r=>r.id===id);
+        if(idx >= 0) list.splice(idx, 1);
+        saveState(); renderPanFinanceBody(key);
+      });
+    });
+  };
+  bindList("panIncomeBody", "panIncomeEmptyNote", pf.income, "pinc", "ยังไม่มีรายรับ — กด \"+ เพิ่มรายรับ\" ด้านบน", "เช่น เงินเดือน");
+  bindList("panCustomExpBody", "panCustomExpEmptyNote", pf.customExpenses, "pexp", "ยังไม่มีรายจ่ายเพิ่มเติม — กด \"+ เพิ่มรายจ่าย\" ด้านบน", "เช่น ค่าเสริมสวย");
+
+  document.getElementById("panAutoExpenseBody").innerHTML = `
+    <tr>
+      <td>💳 ค่าบัตรเครดิต (ป่านคนเดียว) <span class="small-note">(ดึงจากหมวดหมู่ "ป่านคนเดียว" อัตโนมัติ รวมส่วนที่หารครึ่งแล้ว — แก้ไขได้ที่แท็บ "สรุปค่าใช้จ่ายรายเดือน")</span></td>
+      <td class="num">${fmt(autoPanExpense)}</td>
+    </tr>
+  `;
 }
 
 /* ============================= CATEGORY SETTINGS TAB ============================= */
