@@ -314,6 +314,7 @@ function migrateState(parsed){
   if(!parsed.debtItems) parsed.debtItems = JSON.parse(JSON.stringify(DEFAULT_DEBT_ITEMS));
   parsed.debtItems.forEach(d=>{ if(typeof d.totalInstallments !== "number") d.totalInstallments = 0; });
   if(!Array.isArray(parsed.installments)) parsed.installments = [];
+  parsed.installments.forEach(p=>{ if(!p.paid || typeof p.paid !== "object") p.paid = {}; });
   if(!parsed.months) parsed.months = {};
   // Older saved months won't have natFinance (Nat's personal income/expense tracker) yet.
   Object.values(parsed.months).forEach(bucket=>{
@@ -1131,18 +1132,32 @@ function renderDebtTimeline(anchorKey){
 }
 
 /* ============================= PERSONAL INSTALLMENT PLANS (Nat & Pan tabs) ============================= */
-// A plan is { id, owner:"nat"|"pan", name, amount (per month), total (installments), startKey ("YYYY-MM") }.
-// It's time-driven: in month M, the installment number is (M - startKey + 1). The plan counts toward the
-// owner's expenses only while that number is between 1 and total, so nothing has to be ticked each month.
+// A plan is { id, owner:"nat"|"pan", name, amount (per month), total (installments), startKey ("YYYY-MM"),
+// paid: { "YYYY-MM": true } }. The user ticks each month the installment was actually paid. An unticked
+// month does NOT use up an installment — the same installment number is simply due again next month, so
+// the finish date slides later. The plan counts toward the owner's expenses in every month from startKey
+// while installments are still owed (or that month was ticked paid).
 function monthIndex(key){ const [y,m] = key.split("-").map(Number); return y*12 + (m-1); }
 function installmentStatus(p, key){
   const total = Math.max(1, Number(p.total) || 1);
-  const diff = monthIndex(key) - monthIndex(p.startKey);
-  const paidCount = Math.min(total, Math.max(0, diff + 1));
+  const paidMap = p.paid || {};
+  const paidKeys = Object.keys(paidMap).filter(k => paidMap[k]);
+  const paidCount = Math.min(total, paidKeys.length);
+  const paidBefore = paidKeys.filter(k => k < key).length;   // "YYYY-MM" keys sort correctly as strings
+  const paidThis = !!paidMap[key];
+  const upcoming = monthIndex(key) < monthIndex(p.startKey);
+  const finishedBefore = !paidThis && paidBefore >= total;     // everything was already paid in earlier months
+  const finished = paidCount >= total;
+  const remaining = total - paidCount;
+  let finishKey = null;
+  if(!finished){
+    const anchor = upcoming ? p.startKey : key;
+    finishKey = addMonthsToKey(anchor, paidMap[anchor] ? remaining : remaining - 1);
+  }
   return {
-    total, paidCount, remaining: total - paidCount,
-    upcoming: diff < 0, finished: diff >= total, contributes: diff >= 0 && diff < total,
-    finishKey: addMonthsToKey(p.startKey, total - 1)
+    total, paidCount, remaining, paidThis, finished, finishedBefore, upcoming, finishKey,
+    dueNo: Math.min(total, paidBefore + 1),
+    contributes: !upcoming && (paidThis || paidBefore < total)
   };
 }
 function installmentTotalFor(owner, key){
@@ -1159,7 +1174,9 @@ function renderInstallmentsBox(owner, key, boxId, onChange){
     const [sy, sm] = p.startKey.split("-");
     const st = installmentStatus(p, key);
     const status = st.upcoming ? `<span class="muted">ยังไม่เริ่ม</span>`
-      : (st.finished ? `<span class="badge-ok">ผ่อนครบแล้ว</span>` : `งวดที่ ${st.paidCount} / ${st.total}`);
+      : (st.finishedBefore ? `<span class="badge-ok">ผ่อนครบแล้ว</span>`
+        : `งวดที่ ${st.dueNo} / ${st.total} ${st.paidThis ? '<span class="badge-ok">ชำระแล้ว</span>' : '<span class="badge-warn">ยังไม่ชำระ</span>'}`);
+    const canTick = !st.upcoming && !st.finishedBefore;
     const monthOpts = THAI_MONTHS.map((m,i)=>{
       const mm = String(i+1).padStart(2,"0");
       return `<option value="${mm}" ${mm===sm?"selected":""}>${m}</option>`;
@@ -1171,6 +1188,7 @@ function renderInstallmentsBox(owner, key, boxId, onChange){
       <td><select class="cat-select" data-ins="${p.id}" data-f="month">${monthOpts}</select></td>
       <td><input class="inline-edit" type="number" style="width:80px" value="${sy}" data-ins="${p.id}" data-f="year"></td>
       <td>${status}</td>
+      <td><label class="checkbox-row"><input type="checkbox" data-ins-paid="${p.id}" ${st.paidThis ? "checked" : ""} ${canTick ? "" : "disabled"}> จ่ายแล้ว</label></td>
       <td><button class="ghost" data-ins-del="${p.id}">✕</button></td>
     </tr>`;
   }).join("");
@@ -1179,8 +1197,8 @@ function renderInstallmentsBox(owner, key, boxId, onChange){
     const st = installmentStatus(p, key);
     const amt = Number(p.amount || 0);
     const width = (st.paidCount / st.total * 100).toFixed(1);
-    const finishText = st.finished ? "ผ่อนครบแล้ว" : `จะหมดเดือน <b>${monthLabel(st.finishKey)}</b>`;
-    const meta = st.upcoming
+    const finishText = st.finished ? "ผ่อนครบแล้ว" : `คาดว่าจะหมดเดือน <b>${monthLabel(st.finishKey)}</b>`;
+    const meta = (st.upcoming && st.paidCount === 0)
       ? `ยังไม่เริ่ม — เริ่มผ่อน ${monthLabel(p.startKey)} • ทั้งหมด ${st.total} งวด (${fmt(amt * st.total)} ฿)`
       : `ผ่อนไปแล้ว ${st.paidCount} / ${st.total} งวด (${fmt(amt * st.paidCount)} ฿) • เหลืออีก ${st.remaining} งวด (${fmt(amt * st.remaining)} ฿)`;
     return `<div class="debt-timeline-row">
@@ -1196,17 +1214,26 @@ function renderInstallmentsBox(owner, key, boxId, onChange){
         <button data-ins-add="1">+ เพิ่มรายการผ่อน</button>
       </div>
       ${plans.length ? `<table>
-        <thead><tr><th>รายการ</th><th class="num">ยอดต่อเดือน (บาท)</th><th class="num">จำนวนงวด</th><th>เริ่มผ่อนเดือน</th><th>ปี (พ.ศ.)</th><th>งวดเดือนนี้</th><th></th></tr></thead>
+        <thead><tr><th>รายการ</th><th class="num">ยอดต่อเดือน (บาท)</th><th class="num">จำนวนงวด</th><th>เริ่มผ่อนเดือน</th><th>ปี (พ.ศ.)</th><th>งวดเดือนนี้</th><th>ชำระเดือนนี้</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table>
-        <div class="small-note">ยอดผ่อนจะถูกนับรวมในรายจ่ายอัตโนมัติทุกเดือนตั้งแต่เดือนที่เริ่ม จนครบจำนวนงวด — ไม่ต้องติ๊กเอง</div>`
+        <div class="small-note">ติ๊ก "จ่ายแล้ว" ในเดือนที่ชำระงวดนั้นจริง — ถ้าเดือนไหนไม่ติ๊ก งวดจะไม่ลดและถูกยกไปเดือนถัดไป (วันที่ผ่อนหมดจะเลื่อนออกไป) ยอดผ่อนถูกนับรวมในรายจ่ายทุกเดือนตั้งแต่เดือนที่เริ่ม จนกว่าจะผ่อนครบ</div>`
         : `<div class="small-note">ยังไม่มีรายการผ่อน — กด "+ เพิ่มรายการผ่อน" ด้านบน</div>`}
     </div>
     ${plans.length ? `<div class="card"><h3>📊 ความคืบหน้าการผ่อนชำระ (นับถึง ${monthLabel(key)})</h3>${chart}</div>` : ""}
   `;
 
   box.querySelector("[data-ins-add]").addEventListener("click", ()=>{
-    state.installments.push({ id: uid(), owner, name: "", amount: 0, total: 12, startKey: key });
+    state.installments.push({ id: uid(), owner, name: "", amount: 0, total: 12, startKey: key, paid: {} });
     saveState(); onChange();
+  });
+  box.querySelectorAll("[data-ins-paid]").forEach(cb=>{
+    cb.addEventListener("change", ()=>{
+      const p = state.installments.find(x => x.id === cb.dataset.insPaid);
+      if(!p) return;
+      if(!p.paid) p.paid = {};
+      if(cb.checked) p.paid[key] = true; else delete p.paid[key];
+      saveState(); onChange();
+    });
   });
   box.querySelectorAll("[data-ins]").forEach(el=>{
     el.addEventListener("change", ()=>{
